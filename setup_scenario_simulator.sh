@@ -6,7 +6,7 @@ set -euo pipefail
 # Purpose:
 #   - install required system dependencies
 #   - import Scenario Simulator v2 from simulator.repos if missing
-#   - install zmqpp if it is not available
+#   - install Scenario Simulator dependencies with rosdep (incl. zmqpp_vendor)
 #   - apply required compatibility patches
 #   - clean old Scenario Simulator build artifacts
 #   - clean broken install package folders
@@ -133,62 +133,30 @@ if [ "$CURRENT_SCENARIO_COMMIT" != "$EXPECTED_SCENARIO_VERSION" ]; then
   fail "Scenario Simulator commit does not match simulator.repos. Please import/update the repository according to simulator.repos before running this setup script."
 fi
 
-log "Installing zmqpp from source if needed"
+log "Installing Scenario Simulator dependencies with rosdep"
 
-if [ ! -f /usr/local/include/zmqpp/zmqpp.hpp ] || ! ldconfig -p | grep -q "libzmqpp"; then
-  rm -rf /tmp/zmqpp
-  git clone https://github.com/zeromq/zmqpp.git /tmp/zmqpp
-  make -C /tmp/zmqpp -j"$(nproc)"
-  sudo make -C /tmp/zmqpp install
-  sudo ldconfig
-else
-  echo "zmqpp already available."
-fi
+# zmqpp is provided by ros-humble-zmqpp-vendor (rosdep key zmqpp_vendor);
+# quaternion_operation, color_names, embree, glog etc. are resolved the same way.
+# python-yamale-pip has no rosdep definition, so yamale is installed with pip.
+rosdep update --rosdistro humble
+rosdep install -y --ignore-src --from-paths "${WORKSPACE}/src/simulator" \
+  --rosdistro humble --skip-keys python-yamale-pip -r
+pip3 install --user yamale
 
 log "Checking Embree installation"
 
 require_file "/usr/include/embree3/rtcore.h" "Embree header not found. Expected /usr/include/embree3/rtcore.h after installing libembree-dev."
 
-log "Applying compatibility patch for simulation_interface if needed"
+log "Reverting old /usr/local zmqpp patch for simulation_interface if present"
 
-SIM_CMAKE="${SCENARIO_DIR}/simulation/simulation_interface/CMakeLists.txt"
-
-if [ -f "$SIM_CMAKE" ]; then
-  python3 - "$SIM_CMAKE" <<'PY'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-text = path.read_text()
-original = text
-
-# Some older revisions include zmqpp headers but do not explicitly link libzmqpp.
-# The patch is intentionally idempotent.
-if "/usr/local/include" not in text:
-    text = text.replace(
-        "include_directories(\n  include\n  ${CMAKE_BINARY_DIR}\n)",
-        "include_directories(\n  include\n  ${CMAKE_BINARY_DIR}\n  /usr/local/include\n)"
-    )
-
-if "/usr/local/lib/libzmqpp.so" not in text:
-    text = text.replace(
-        "target_link_libraries(simulation_interface\n  ${PROTOBUF_LIBRARY}\n  pthread\n  sodium\n  zmq\n)",
-        "target_link_libraries(simulation_interface\n  ${PROTOBUF_LIBRARY}\n  pthread\n  sodium\n  /usr/local/lib/libzmqpp.so\n  zmq\n)"
-    )
-
-    text = text.replace(
-        "target_link_libraries(test_conversion simulation_interface)",
-        "target_link_libraries(test_conversion\n  simulation_interface\n  /usr/local/lib/libzmqpp.so\n  zmq\n)"
-    )
-
-if text != original:
-    path.write_text(text)
-    print(f"Patched {path}")
-else:
-    print(f"No simulation_interface CMake patch needed for {path}")
-PY
+# Older versions of this script built zmqpp into /usr/local and patched
+# simulation_interface to link /usr/local/lib/libzmqpp.so. zmqpp_vendor makes
+# that unnecessary, and the patch breaks the build when /usr/local has no zmqpp.
+if git -C "${SCENARIO_DIR}" diff --quiet -- simulation/simulation_interface/CMakeLists.txt; then
+  echo "simulation_interface CMakeLists.txt is unmodified."
 else
-  echo "simulation_interface CMakeLists.txt not found; skipping patch."
+  git -C "${SCENARIO_DIR}" checkout -- simulation/simulation_interface/CMakeLists.txt
+  echo "Reverted simulation_interface CMakeLists.txt."
 fi
 
 log "Applying compatibility patch for cpp_mock_scenarios if needed"
@@ -260,10 +228,6 @@ log "Building Scenario Simulator runners"
 source_setup_file /opt/ros/humble/setup.bash
 source_setup_file "${WORKSPACE}/install/setup.bash"
 
-export LD_LIBRARY_PATH="/usr/local/lib:${LD_LIBRARY_PATH:-}"
-export LIBRARY_PATH="/usr/local/lib:${LIBRARY_PATH:-}"
-export CPLUS_INCLUDE_PATH="/usr/local/include:${CPLUS_INCLUDE_PATH:-}"
-
 colcon build --symlink-install \
   --packages-up-to scenario_test_runner random_test_runner \
   --allow-overriding autoware_common_msgs autoware_planning_msgs \
@@ -273,8 +237,6 @@ log "Verifying installed packages"
 
 source_setup_file /opt/ros/humble/setup.bash
 source_setup_file "${WORKSPACE}/install/setup.bash"
-
-export LD_LIBRARY_PATH="/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
 ros2 pkg list | grep -E "scenario_test_runner|random_test_runner|simple_sensor_simulator|openscenario_interpreter|traffic_simulator"
 

@@ -17,7 +17,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y install --no-ins
   && rm -rf /var/lib/apt/lists/*
 
 ## Copy files
-COPY autoware.repos setup-dev-env.sh ansible-galaxy-requirements.yaml amd64.env arm64.env /autoware/
+COPY autoware.repos simulator.repos setup-dev-env.sh ansible-galaxy-requirements.yaml amd64.env arm64.env /autoware/
 COPY ansible/ /autoware/ansible/
 WORKDIR /autoware
 RUN ls /autoware
@@ -34,6 +34,21 @@ RUN --mount=type=ssh \
   && vcs import src < autoware.repos \
   && rosdep update \
   && DEBIAN_FRONTEND=noninteractive rosdep install -y --ignore-src --from-paths src --rosdistro "$ROS_DISTRO" \
+  && apt-get clean \
+  && rm -rf /var/lib/apt/lists/*
+
+## Install Scenario Simulator dependencies (simulator.repos), used in the course.
+## The simulator sources are imported only to resolve their dependencies and are
+## removed afterwards, so the builder/prebuilt stages are unchanged.
+## python-yamale-pip has no rosdep definition, so yamale is installed with pip.
+# hadolint ignore=DL3008,DL3013
+RUN apt-get update \
+  && mkdir -p /tmp/simulator-src \
+  && vcs import /tmp/simulator-src < simulator.repos \
+  && DEBIAN_FRONTEND=noninteractive rosdep install -y --ignore-src --from-paths src /tmp/simulator-src \
+     --rosdistro "$ROS_DISTRO" --skip-keys python-yamale-pip \
+  && pip install --no-cache-dir yamale \
+  && rm -rf /tmp/simulator-src \
   && apt-get clean \
   && rm -rf /var/lib/apt/lists/*
 
